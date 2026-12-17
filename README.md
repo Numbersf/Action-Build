@@ -40,7 +40,7 @@
 >
 >>`_？ Android19 (？)`
 >
->>`_？ Android18 (？)`<strong>
+>>`_d Android18 (Daifuku)`<strong>
 >
 >>`_c Android17 (Cinnamon Bun)`
 >
