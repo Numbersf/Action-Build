@@ -2,37 +2,39 @@
 import java.io.File
 import kotlin.system.exitProcess
 
-/** sed '/pattern/a text' —— 在匹配到的每一行之后插入若干新行 */
+/** 在第一个匹配的锚点之后插入行(不重复已有的行) */
 fun File.insertAfter(anchor: Regex, vararg newLines: String) {
-    val out = mutableListOf<String>()
-    for (line in readLines()) {
-        out.add(line)
-        if (anchor.containsMatchIn(line)) out.addAll(newLines)
-    }
-    writeText(out.joinToString("\n") + "\n")
+    if (!exists()) return
+    val lines = readLines().toMutableList()
+    val missing = newLines.filterNot { wanted -> lines.any { it.trim() == wanted.trim() } }
+    if (missing.isEmpty()) return
+    val index = lines.indexOfFirst { anchor.containsMatchIn(it) }
+    if (index < 0) return
+    lines.addAll(index + 1, missing)
+    writeText(lines.joinToString("\n") + "\n")
 }
 
 fun File.insertAfterFirst(anchor: Regex, vararg newLines: String) {
-    val out = mutableListOf<String>()
-    var inserted = false
-    for (line in readLines()) {
-        out.add(line)
-        if (!inserted && anchor.containsMatchIn(line)) {
-            out.addAll(newLines)
-            inserted = true
-        }
-    }
-    writeText(out.joinToString("\n") + "\n")
+    if (!exists()) return
+    val lines = readLines().toMutableList()
+    val missing = newLines.filterNot { wanted -> lines.any { it.trim() == wanted.trim() } }
+    if (missing.isEmpty()) return
+    val index = lines.indexOfFirst { anchor.containsMatchIn(it) }
+    if (index < 0) return
+    lines.addAll(index + 1, missing)
+    writeText(lines.joinToString("\n") + "\n")
 }
 
-/** sed '/pattern/i text' —— 在匹配到的每一行之前插入若干新行 */
+/** 在第一个匹配的锚点之前插入行(不重复已有的行) */
 fun File.insertBefore(anchor: Regex, vararg newLines: String) {
-    val out = mutableListOf<String>()
-    for (line in readLines()) {
-        if (anchor.containsMatchIn(line)) out.addAll(newLines)
-        out.add(line)
-    }
-    writeText(out.joinToString("\n") + "\n")
+    if (!exists()) return
+    val lines = readLines().toMutableList()
+    val missing = newLines.filterNot { wanted -> lines.any { it.trim() == wanted.trim() } }
+    if (missing.isEmpty()) return
+    val index = lines.indexOfFirst { anchor.containsMatchIn(it) }
+    if (index < 0) return
+    lines.addAll(index, missing)
+    writeText(lines.joinToString("\n") + "\n")
 }
 
 fun File.insertBeforeFirst(anchor: Regex, vararg newLines: String) {
@@ -104,7 +106,7 @@ fun File.replaceWholeLine(oldLine: String, newLine: String) {
 
 val kmi = System.getenv("KMI") ?: ""
 val sublevel = (System.getenv("SUBLEVEL") ?: "0").toIntOrNull() ?: 0
-val mode = args.getOrNull(0) ?: "apply" // apply | postfix | revert
+val mode = args.getOrNull(0) ?: "apply" // apply | prepare-patch | postfix | revert
 val workDir = args.getOrNull(1) ?: "kernel_workspace/kernel_platform/common"
 
 fun f(relPath: String) = File(workDir, relPath)
@@ -133,48 +135,80 @@ fun addInotifyMarkUserMaskFunction(file: File) {
 }
 
 fun applyFdinfo(file: File) {
-    file.deleteBlock(fdinfoCommentStart, fdinfoCommentEnd)
-    logApply(file, "removed inline mask-computation comment block ending at 'u32 mask = mark->mask & IN_ALL_EVENTS;' inside inotify_fdinfo()")
-    file.replaceEachLine(Regex("""\bmask,\s*mark->ignored_mask"""), "inotify_mark_user_mask(mark)")
-    logApply(file, "replaced seq_printf argument 'mask, mark->ignored_mask' with inotify_mark_user_mask(mark) call")
-    file.replaceEachLine(Regex("""ignored_mask:%x"""), "ignored_mask:0")
-    logApply(file, "replaced format specifier 'ignored_mask:%x' with literal 'ignored_mask:0'")
-    addInotifyMarkUserMaskFunction(file)
-    logApply(file, "inserted new static inline inotify_mark_user_mask() helper function before inotify_fdinfo()")
+    if (!file.exists()) return
+    var src = file.readText()
+    val helper = """static inline u32 inotify_mark_user_mask(struct fsnotify_mark *mark)
+{
+	return mark->mask & IN_ALL_EVENTS;
+}
+"""
+    val func = Regex("""(?m)^static void inotify_fdinfo\(struct seq_file \*m, struct fsnotify_mark \*mark\)$""")
+    val targetCall = Regex("""seq_printf\(m, "inotify wd:%x ino:%lx sdev:%x mask:%x ignored_mask:0 ",\s*\n[ \t]*inode_mark->wd, inode->i_ino, inode->i_sb->s_dev,\s*\n[ \t]*inotify_mark_user_mask\(mark\)\);""")
+    if (!func.containsMatchIn(src)) {
+        failFix("fdinfo.c: inotify_fdinfo() not found; refusing unsafe compatibility rewrite")
+    }
+    if (targetCall.containsMatchIn(src) &&
+        Regex("""(?m)^static inline u32 inotify_mark_user_mask\(struct fsnotify_mark \*mark\)$""").containsMatchIn(src) &&
+        !Regex("""(?m)^\s*u32 mask = mark->mask & IN_ALL_EVENTS;""").containsMatchIn(src)) {
+        println("${tag("apply", "31")}-${file.rel()}: already in SUSFS fdinfo shape")
+        return
+    }
+
+    val comment = Regex("""(if \(inode\) \{\n)[ \t]*/\*.*?\n[ \t]*\*/[ \t]*\n""", RegexOption.DOT_MATCHES_ALL)
+    src = comment.replaceFirst(src, "$1")
+    src = Regex("""(?m)^[ \t]*u32 mask = mark->mask & IN_ALL_EVENTS;\n""").replaceFirst(src, "")
+    val call = Regex(
+        """(?m)([ \t]*)seq_printf\(m, "inotify wd:%x ino:%lx sdev:%x mask:%x ignored_mask:%x ",\n([ \t]*)inode_mark->wd, inode->i_ino, inode->i_sb->s_dev,\n[ \t]*)mask, mark->ignored_mask\);"""
+    )
+    val match = call.find(src)
+    if (match != null) {
+        src = src.replaceRange(
+            match.range,
+            """${match.groupValues[1]}seq_printf(m, "inotify wd:%x ino:%lx sdev:%x mask:%x ignored_mask:0 ",
+${match.groupValues[2]}inode_mark->wd, inode->i_ino, inode->i_sb->s_dev,
+${match.groupValues[2]}inotify_mark_user_mask(mark));"""
+        )
+    }
+    if (!Regex("""(?m)^static inline u32 inotify_mark_user_mask\(struct fsnotify_mark \*mark\)$""").containsMatchIn(src)) {
+        src = func.replaceFirst(src, helper + "\n" + "$0")
+    }
+    if (!targetCall.containsMatchIn(src) || Regex("""(?m)^\s*u32 mask = mark->mask & IN_ALL_EVENTS;""").containsMatchIn(src)) {
+        failFix("fdinfo.c: failed to reshape inotify_fdinfo() into the SUSFS patch's expected form")
+    }
+    file.writeText(src)
+    logApply(file, "reshaped inotify_fdinfo() to the SUSFS fake-patch form with an anchored helper and verified call")
 }
 
 // android15-6.6 SUBLEVEL<=30 特殊单独处理
 
 fun applyAndroid15VmaBlock(taskMmu: File, namespace: File) {
-    // 1) 在含 smap_gather_stats(vma, &mss, last_vma_end); 的行之后插入新语句
     taskMmu.insertAfter(
         Regex("""smap_gather_stats\(vma, &mss, last_vma_end\);"""),
         "last_vma_end = vma->vm_end;"
     )
     logApply(taskMmu, "inserted 'last_vma_end = vma->vm_end;' immediately after the smap_gather_stats(vma, &mss, last_vma_end); call")
 
-    // 2) 从文件末尾往前找最后一处 "last_vma_end = vma->vm_end;"，
-    //    给它加缩进并在其后补一个 "}"，再往前找最近的
-    //    "if (vma->vm_end > last_vma_end)" 把行尾的 ")" 换成 ") {"
     val lines = taskMmu.readLines().toMutableList()
-    val ifPattern = Regex("""if\s*\(vma->vm_end > last_vma_end\)""")
-    val trailingParen = Regex("""\)\s*$""")
-
-    for (i in lines.indices.reversed()) {
-        if (lines[i].contains("last_vma_end = vma->vm_end;")) {
-            lines[i] = "\t\t\t\t" + lines[i]
-            lines.add(i + 1, "\t\t\t}")
-            for (j in i downTo 0) {
-                if (ifPattern.containsMatchIn(lines[j])) {
-                    lines[j] = trailingParen.replace(lines[j], ") {")
-                    break
-                }
+    val alreadyBraced = lines.any { it.contains("if (vma->vm_end > last_vma_end) {") }
+    if (!alreadyBraced) {
+        val ifPattern = Regex("""if\s*\(vma->vm_end > last_vma_end\)\s*$""")
+        val trailingParen = Regex("""\)\s*$""")
+        var fixed = false
+        for (i in lines.indices.reversed()) {
+            if (lines[i].contains("last_vma_end = vma->vm_end;")) {
+                val ifIndex = (i downTo 0).firstOrNull { ifPattern.containsMatchIn(lines[it]) }
+                    ?: failFix("6.6 task_mmu.c: Case 4 if-anchor not found")
+                lines[ifIndex] = trailingParen.replace(lines[ifIndex], ") {")
+                lines[i] = "\t" + lines[i]
+                lines.add(i + 1, lines[ifIndex].takeWhile { it == '\t' } + "}")
+                fixed = true
+                break
             }
-            break
         }
+        if (!fixed) failFix("6.6 task_mmu.c: Case 4 last_vma_end anchor not found")
+        taskMmu.writeText(lines.joinToString("\n") + "\n")
+        logApply(taskMmu, "braced the show_smaps_rollup Case 4 block")
     }
-    taskMmu.writeText(lines.joinToString("\n") + "\n")
-    logApply(taskMmu, "opened a new '{ ... }' block by appending '{' to the trailing 'if (vma->vm_end > last_vma_end)' and inserting a closing '}' after the last 'last_vma_end = vma->vm_end;' statement, re-indenting that statement one level deeper")
 
     // 3) task_mmu.c: 在 "int ret = 0, copied = 0;" 之后插入两行
     taskMmu.insertAfter(
@@ -237,8 +271,10 @@ fun fixSusMapTaskMmu() {
         val body = text.substring(rollRange.first, rollRange.last + 1)
         if (!body.contains("SUSFS_IS_INODE_SUS_MAP")) {
             val oldCall = Regex("""(?m)^([ \t]+)smap_gather_stats\(vma, &mss, (0|last_vma_end)\);$""")
+            val oldCallCount = oldCall.findAll(body).count()
             val nb: String
-            if (oldCall.containsMatchIn(body)) {
+            if (oldCallCount > 0) {
+                if (oldCallCount != 3) failFix("show_smaps_rollup: expected 3 pre-refactor smap_gather_stats() calls, found $oldCallCount")
                 nb = oldCall.replace(body) { mr ->
                     val indent = mr.groupValues[1]
                     val off = mr.groupValues[2]
@@ -282,6 +318,58 @@ fun fixSusMapTaskMmu() {
             logPostfix(rej, "removed stale .rej after manual SUS_MAP port")
         }
     }
+}
+
+fun preparePatch(patchFile: File) {
+    if (!patchFile.exists()) failFix("SUSFS patch not found: ${patchFile.path}")
+    val execFile = f("fs/exec.c")
+    val mmuFile = f("fs/proc/task_mmu.c")
+    if (!execFile.exists() || !mmuFile.exists()) failFix("6.12 compatibility sources are missing")
+    val execSource = execFile.readText()
+    val mmuSource = mmuFile.readText()
+    val oldRollup = mmuSource.contains("\tvma_start = vma->vm_start;\n\tdo {\n") &&
+        mmuSource.contains("\t\tsmap_gather_stats(vma, &mss, 0);")
+    val sections = Regex("(?m)(?=^diff --git )").split(patchFile.readText()).toMutableList()
+
+    for (i in sections.indices) {
+        var section = sections[i]
+        if (section.startsWith("diff --git a/fs/exec.c ")) {
+            if (!execSource.contains("#include <linux/dma-buf.h>")) {
+                val old = " #include <linux/dma-buf.h>\n"
+                if (section.split(old).size != 2)
+                    failFix("6.12 patch: unexpected fs/exec.c dma-buf include hunk")
+                section = section.replaceFirst(old, "")
+                val hunk = Regex("""(?m)^@@ -(\d+),(\d+) \+(\d+),(\d+) @@""")
+                val m = hunk.find(section) ?: failFix("6.12 patch: fs/exec.c hunk header not found")
+                val oldCount = m.groupValues[2].toInt()
+                val newCount = m.groupValues[4].toInt()
+                section = section.replaceRange(m.range, "@@ -${m.groupValues[1]},${oldCount - 1} +${m.groupValues[3]},${newCount - 1} @@")
+            }
+        } else if (section.startsWith("diff --git a/fs/proc/task_mmu.c ")) {
+            if (mmuSource.contains("if (!vma_pages(vma))")) {
+                val old = " \tif (!vma_data_pages(vma))\n"
+                if (section.split(old).size != 2) failFix("6.12 patch: unexpected show_smap vma_pages hunk")
+                section = section.replaceFirst(old, " \tif (!vma_pages(vma))\n")
+            }
+            if (oldRollup) {
+                val hunks = Regex("(?m)(?=^@@ )").split(section)
+                val kept = mutableListOf(hunks.first())
+                var removed = 0
+                for (h in hunks.drop(1)) {
+                    val header = h.substringBefore('\n')
+                    if (header.contains("show_smaps_rollup") &&
+                        (h.contains("goto bypass_orig_flow;\n") || h.contains("\n+bypass_orig_flow:\n"))) {
+                        removed++
+                    } else kept.add(h)
+                }
+                if (removed != 2) failFix("6.12 patch: expected two show_smaps_rollup SUS_MAP hunks, found $removed")
+                section = kept.joinToString("")
+            }
+        }
+        sections[i] = section
+    }
+    patchFile.writeText(sections.joinToString(""))
+    println("${tag("apply", "31")}-${patchFile.name}: adapted for ${if (oldRollup) "pre-refactor" else "current"} 6.12 smaps_rollup and exec.c layout")
 }
 
 /** 兜底修复 */
@@ -362,7 +450,36 @@ fun applyPostPatchFixups() {
 }
 
 // Main
+fun adaptSusfsSource() {
+    val susfs = f("fs/susfs.c")
+    if (!susfs.exists() || kmi == "android17-6.18") return
+    var src = susfs.readText()
+    val oldSwitch = "static struct cred *susfs_switch_to_ksu_domain(void) {"
+    val newSwitch = "static struct cred * __maybe_unused susfs_switch_to_ksu_domain(void) {"
+    val oldRestore = "static void susfs_restore_creds(struct cred *orig_cred) {"
+    val newRestore = "static void __maybe_unused susfs_restore_creds(struct cred *orig_cred) {"
+    if (src.contains(oldSwitch)) src = src.replaceFirst(oldSwitch, newSwitch)
+    if (src.contains(oldRestore)) src = src.replaceFirst(oldRestore, newRestore)
+
+    val fsHeader = f("include/linux/fs.h")
+    val hasIUserNs = fsHeader.exists() && fsHeader.readText().contains("i_user_ns")
+    if (!hasIUserNs && src.contains("i_user_ns")) {
+        val uidCall = Regex("""i_uid_into_mnt\(i_user_ns\(([^()]*)\),""")
+        val count = uidCall.findAll(src).count()
+        if (count == 0) failFix("fs/susfs.c references i_user_ns but no supported i_uid_into_mnt() call was found")
+        src = uidCall.replace(src) { "i_uid_into_mnt(&init_user_ns," }
+        if (src.contains("i_user_ns")) failFix("fs/susfs.c still contains i_user_ns references after idmap adaptation")
+        logApply(susfs, "rewrote $count legacy i_uid_into_mnt() call(s) to use &init_user_ns")
+    }
+    if (src != susfs.readText()) {
+        susfs.writeText(src)
+        logApply(susfs, "marked SUSFS credential helpers __maybe_unused where required")
+    }
+}
+
 fun apply() {
+    adaptSusfsSource()
+
     if (kmi == "android12-5.10") {
         if (sublevel <= 43) {
             val file = f("fs/proc/base.c")
@@ -477,6 +594,20 @@ fun apply() {
 
 fun postfix() {
     applyPostPatchFixups()
+    if (kmi != "android17-6.18") {
+        val fdinfo = f("fs/notify/fdinfo.c")
+        if (fdinfo.exists()) {
+            var src = fdinfo.readText()
+            val wide = Regex("""static void show_fdinfo\(struct seq_file \*m, struct file \*f,\s*\n\s*void \(\*show\)\(struct seq_file \*m,\s*\n\s*struct fsnotify_mark \*mark,\s*\n\s*struct file \*file\)\)""")
+            val fan2 = Regex("""static void fanotify_fdinfo\(struct seq_file \*m, struct fsnotify_mark \*mark\)""")
+            val fan3 = Regex("""static void fanotify_fdinfo\(struct seq_file \*m, struct fsnotify_mark \*mark,\s*\n?\s*struct file \*file\)""")
+            if (wide.containsMatchIn(src) && !fan3.containsMatchIn(src) && fan2.containsMatchIn(src)) {
+                src = fan2.replaceFirst(src, "static void fanotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark,\n\t\t\t     struct file *file)")
+                fdinfo.writeText(src)
+                logPostfix(fdinfo, "widened fanotify_fdinfo() to match the SUSFS show_fdinfo() callback")
+            }
+        }
+    }
 }
 
 fun revert() {
@@ -501,17 +632,6 @@ fun revert() {
             openC.deleteLine(Regex("""#include <linux/mnt_idmapping\.h>$"""))
             logRevert(openC, "removed #include <linux/mnt_idmapping.h>")
 
-            val susfs = f("fs/susfs.c")
-            susfs.replaceEachLine(
-                Regex(Regex.escape("i_uid_into_mnt(i_user_ns(&fi->inode), &fi->inode).val")),
-                "i_uid_into_mnt(&init_user_ns, &fi->inode).val"
-            )
-            logRevert(susfs, "reverted i_uid_into_mnt(i_user_ns(&fi->inode), &fi->inode).val back to i_uid_into_mnt(&init_user_ns, &fi->inode).val")
-            susfs.replaceEachLine(
-                Regex(Regex.escape("i_uid_into_mnt(i_user_ns(inode), inode).val")),
-                "i_uid_into_mnt(&init_user_ns, inode).val"
-            )
-            logRevert(susfs, "reverted i_uid_into_mnt(i_user_ns(inode), inode).val back to i_uid_into_mnt(&init_user_ns, inode).val")
         }
         if (sublevel >= 123) {
             val memory = f("mm/memory.c")
@@ -571,12 +691,14 @@ fun revert() {
     }
 }
 
+
 when (mode) {
     "apply" -> apply()
+    "prepare-patch" -> preparePatch(File(args.getOrNull(2) ?: ""))
     "postfix" -> postfix()
     "revert" -> revert()
     else -> {
-        println("Usage: kotlin SusfsCompat.kts <apply|postfix|revert> [workDir]")
+        println("Usage: kotlin SusfsCompat.kts <apply|prepare-patch|postfix|revert> [workDir] [patchFile]")
         exitProcess(1)
     }
 }
