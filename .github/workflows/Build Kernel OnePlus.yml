@@ -1036,7 +1036,6 @@ jobs:
           # BakaSU配置
           kcfg_set "CONFIG_KSU=y"
           kcfg_set "CONFIG_KSU_MULTI_MANAGER_SUPPORT=y"
-          kcfg_set "CONFIG_KSU_TOOLKIT_SUPPORT=y"
           if [[ -n "$KSU_CUSTOM_TAG" ]]; then
             kcfg_set "CONFIG_KSU_FULL_NAME_FORMAT=\"%TAG_NAME%-${KSU_CUSTOM_TAG}@${KSU_BUILTIN_BRANCH}[%COMMIT_SHA%]\""
           fi
