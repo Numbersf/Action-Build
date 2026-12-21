@@ -859,7 +859,7 @@ jobs:
           cd ./common
 
           if [ "${{ github.event.inputs.SUSFS_META }}" != "-1" ]; then
-            kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsCompat.kts" apply "$PWD" || echo "::warning::SusfsCompat apply 失败"
+            kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsCompat.kts" apply "$PWD"
           fi
 
           if [ "$KMI" == "android13-5.15" ] && [ "$SUBLEVEL" -lt 123 ]; then
@@ -871,10 +871,38 @@ jobs:
 
           if [ "${{ github.event.inputs.SUSFS_META }}" != "-1" ]; then
             echo "正在打susfs补丁"
-            kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsContext.kts" "$PWD" "$PWD/50_add_susfs_in_gki-${{ env.KANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch"
-            patch -p1 < 50_add_susfs_in_gki-${{ env.KANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch || true
-            kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsCompat.kts" postfix "$PWD" || echo "::warning::SusfsCompat postfix 失败"
-            kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsCompat.kts" revert "$PWD" || echo "::warning::SusfsCompat revert 失败"
+            SUSFS_PATCH="50_add_susfs_in_gki-${{ env.KANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch"
+
+            if [ "$KMI" = "android16-6.12" ]; then
+              kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsCompat.kts" prepare-patch "$PWD" "$PWD/$SUSFS_PATCH"
+            fi
+
+            kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsContext.kts" "$PWD" "$PWD/$SUSFS_PATCH"
+
+            if ! patch -p1 < "$SUSFS_PATCH"; then
+              echo "::warning::SUSFS patch encountered conflicts; attempting compatibility fixes"
+
+              # 修复较旧的 5.10/5.15 LTS 内核树在 vfs_statx() 中多了一个 vfs_getattr() ,导致 SUS_KSTAT 补丁块发生偏移
+              if [ -f fs/stat.c.rej ] &&
+                 grep -q '^+orig_flow:' fs/stat.c.rej &&
+                 grep -qF 'error = user_path_at(dfd, filename, lookup_flags, &path);' fs/stat.c &&
+                 patch -p1 < "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/patches/susfs/stat_vfs_statx_lts.patch"; then
+                rm -f fs/stat.c.rej
+                echo "fs/stat.c: vfs_statx() adapted for the LTS error branch"
+              fi
+
+              # 修复 6.1.25 之前的 scripts/kallsyms.c 不包含 --lto-clang 对应的处理逻辑
+              if [ -f scripts/kallsyms.c.rej ] &&
+                 grep -q 'ksu-susfs-symbol-hide' scripts/kallsyms.c.rej &&
+                 ! grep -q 'lto-clang' scripts/kallsyms.c &&
+                 patch -p1 < "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/patches/susfs/scripts_kallsyms_no_lto_clang.patch"; then
+                rm -f scripts/kallsyms.c.rej
+                echo "scripts/kallsyms.c: adapted for pre-lto-clang source"
+              fi
+            fi
+
+            kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsCompat.kts" postfix "$PWD"
+            kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsCompat.kts" revert "$PWD"
             echo "susfs_patch完成"
           fi
           source $REJ_CHECKER
