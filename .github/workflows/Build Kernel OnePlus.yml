@@ -529,9 +529,10 @@ jobs:
         run: |
           cd kernel_workspace/kernel_platform
           # 获取内核 Android 版本号(KANDROID_VERSION)以及内核版本号(KERNEL_VERSION 2位)
+          KMI=""
           for f in ./common/build.config.constants ./common/build.config.common; do
             if [ -f "$f" ]; then
-              KMI=$(grep -m1 '^BRANCH=' "$f" | cut -d= -f2)
+              KMI=$(grep -m1 '^BRANCH=' "$f" | cut -d= -f2- | sed -E "s/^['\"]//; s/['\"]$//")
               [ -n "$KMI" ] && break
             fi
           done
@@ -587,7 +588,7 @@ jobs:
           # 从 build.config.constants 读取 RUSTC_VERSION
           RUSTC_VERSION=""
           if [[ -f ./common/build.config.constants ]]; then
-            RUSTC_VERSION=$(grep '^RUSTC_VERSION=' ./common/build.config.constants | cut -d'=' -f2 || true)
+            RUSTC_VERSION=$(grep -m1 '^RUSTC_VERSION=' ./common/build.config.constants | cut -d'=' -f2- | sed -E "s/^['\"]//; s/['\"]$//" || true)
           fi
           if [[ -n "$RUSTC_VERSION" ]]; then
             echo "✅ RUSTC_VERSION(原始)=$RUSTC_VERSION"
@@ -1245,7 +1246,7 @@ jobs:
           # 从 build.config.common 读取 CLANG_PREBUILT_BIN，或者用递推路径 fallback
           CLANG_PREBUILT_BIN=""
           if [[ -f ./common/build.config.common ]]; then
-            CLANG_PREBUILT_BIN=$(grep '^CLANG_PREBUILT_BIN=' ./common/build.config.common | cut -d'=' -f2-)
+            CLANG_PREBUILT_BIN=$(grep -m1 '^CLANG_PREBUILT_BIN=' ./common/build.config.common | cut -d'=' -f2- | sed -E "s/^['\"]//; s/['\"]$//")
           fi
 
           if [[ -z "$CLANG_PREBUILT_BIN" ]]; then
@@ -1253,12 +1254,13 @@ jobs:
           fi
 
           # 优先尝试从 CLANG_PREBUILT_BIN 识别出 clang-r，再去掉 clang-，作为 CLANG_VERSION
+          CLANG_VERSION=""
           if [[ "$CLANG_PREBUILT_BIN" =~ clang-(r[0-9a-z]+) ]]; then
             CLANG_VERSION="${BASH_REMATCH[1]}"
           else
             # 如果未匹配到，尝试从 build.config.constants 提取
             if [[ -f ./common/build.config.constants ]]; then
-              CLANG_VERSION=$(grep '^CLANG_VERSION=' ./common/build.config.constants | cut -d'=' -f2 || true)
+              CLANG_VERSION=$(grep -m1 '^CLANG_VERSION=' ./common/build.config.constants | cut -d'=' -f2- | sed -E "s/^['\"]//; s/['\"]$//" || true)
             fi
           fi
 
