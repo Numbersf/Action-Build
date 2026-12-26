@@ -201,7 +201,7 @@ jobs:
         if: ${{ github.event.inputs.SPACE_NOCLEAN == 'false' }}
         env:
           ROOT_RESERVE_MB: '8192'
-          TEMP_RESERVE_MB: '2048'
+          TEMP_RESERVE_MB: '6144'
           REMOVE_DOTNET: 'true'
           REMOVE_ANDROID: 'true'
           REMOVE_HASKELL: 'true'
