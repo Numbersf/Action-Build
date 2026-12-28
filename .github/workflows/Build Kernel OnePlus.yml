@@ -65,6 +65,8 @@ on:
           - oneplus_pad_3_pro
           - oneplus_pad_4
           - oneplus_ace6_ultra
+          - oneplus_16
+          - oneplus_16_aosp
       SUSFS_CI:
         type: choice
         description: "SUSFS模块下载调用方向//SUSFS module branch"
@@ -581,29 +583,6 @@ jobs:
 
           # 内核版本的数字转换，仅前两位不包含 SUBLEVEL
           echo "KERNEL_SHORT_PATCH_VERSION=$(echo $NEW_VERSION | cut -d. -f1,2 | tr '.' '_')" >> $GITHUB_ENV
-
-      - name: Rust Version Handling
-        run: |
-          cd kernel_workspace/kernel_platform
-          # 从 build.config.constants 读取 RUSTC_VERSION
-          RUSTC_VERSION=""
-          if [[ -f ./common/build.config.constants ]]; then
-            RUSTC_VERSION=$(grep -m1 '^RUSTC_VERSION=' ./common/build.config.constants | cut -d'=' -f2- | sed -E "s/^['\"]//; s/['\"]$//" || true)
-          fi
-          if [[ -n "$RUSTC_VERSION" ]]; then
-            echo "✅ RUSTC_VERSION(原始)=$RUSTC_VERSION"
-            RUSTC_DIR_VERSION=$(echo "$RUSTC_VERSION" | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+')
-            if [[ -z "$RUSTC_DIR_VERSION" ]]; then
-              RUSTC_DIR_VERSION="$RUSTC_VERSION"
-            fi
-            echo "✅ RUSTC_DIR_VERSION(用于目录匹配)=$RUSTC_DIR_VERSION"
-            echo "RUSTC_VERSION=$RUSTC_VERSION" >> $GITHUB_ENV
-            echo "RUSTC_DIR_VERSION=$RUSTC_DIR_VERSION" >> $GITHUB_ENV
-            echo "ENABLE_RUST=true" >> $GITHUB_ENV
-          else
-            echo "✅ RUSTC_VERSION 未找到，Rust 编译已禁用"
-            echo "ENABLE_RUST=false" >> $GITHUB_ENV
-          fi
 
       # 自定义内核后缀
       - name: Custom Kernel Suffix if set
@@ -1167,10 +1146,6 @@ jobs:
             kcfg_set "CONFIG_OPLUS_FEATURE_BUILDVARIANT=m"
             kcfg_set "CONFIG_OPLUS_FEATURE_OPROJECT=m"
           fi
-          if [[ "$ENABLE_RUST" == "true" ]]; then
-            kcfg_set "CONFIG_RUST=y"
-            kcfg_set "CONFIG_ANDROID_BINDER_IPC_RUST=m"
-          fi
 
       # Custom kernel build time, without adding #1 SMP PREEMPT 自定义内核构建时间，不要加入#1 SMP PREEMPT
       - name: Custom BUILD_TIME
@@ -1233,16 +1208,6 @@ jobs:
           CLANG_PREBUILT_NAME=$(basename "${CLANG_PREBUILT_NAME:-}")
           echo "✅ CLANG_PREBUILT_NAME=$CLANG_PREBUILT_NAME"
 
-          KERNEL_BUILD_TOOLS_PREBUILT_NAME=$(find "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform" -maxdepth 1 -type d -name 'prebuilts*' -exec test -d '{}/kernel-build-tools' \; -print | head -1)
-          KERNEL_BUILD_TOOLS_PREBUILT_NAME=$(basename "${KERNEL_BUILD_TOOLS_PREBUILT_NAME:-}")
-          echo "✅ KERNEL_BUILD_TOOLS_PREBUILT_NAME=$KERNEL_BUILD_TOOLS_PREBUILT_NAME"
-
-          if [[ "$ENABLE_RUST" == "true" ]]; then
-            RUST_TOOLS_PREBUILT_NAME=$(find "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform" -maxdepth 1 -type d -name 'prebuilts*' -exec test -d '{}/rust' \; -print | head -1)
-            RUST_TOOLS_PREBUILT_NAME=$(basename "${RUST_TOOLS_PREBUILT_NAME:-}")
-            echo "✅ RUST_TOOLS_PREBUILT_NAME=$RUST_TOOLS_PREBUILT_NAME"
-          fi
-
           # 从 build.config.common 读取 CLANG_PREBUILT_BIN，或者用递推路径 fallback
           CLANG_PREBUILT_BIN=""
           if [[ -f ./common/build.config.common ]]; then
@@ -1295,53 +1260,16 @@ jobs:
           echo "✅ LIBCLANG_PATH=$LIBCLANG_PATH"
           export PATH="/usr/lib/ccache:$PATH"
 
-          # BINDGEN 检测与 fallback
-          if [[ "$ENABLE_RUST" == "true" ]]; then
-            BINDGEN_BIN="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/$CLANG_PREBUILT_NAME/clang-tools/linux-x86/bin/bindgen"
-            if [ -x "$BINDGEN_BIN" ]; then
-              export BINDGEN="$BINDGEN_BIN"
-              echo "✅ bindgen exists: $BINDGEN_BIN"
-            else
-              echo "⚠️ prebuilts bindgen 未找到，fallback 到 cargo 安装 bindgen 0.69.5"
-              echo "::group::Install bindgen via cargo"
-              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
-              source "$HOME/.cargo/env"
-              cargo install bindgen-cli --version 0.69.5
-              echo "::endgroup::"
-              BINDGEN_BIN=$(which bindgen)
-              export BINDGEN="$BINDGEN_BIN"
-              echo "✅ BINDGEN_BIN (cargo): $BINDGEN_BIN"
-            fi
-          fi
-
-          # PAHOLE 检测与 fallback
-          PAHOLE_BIN="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/$KERNEL_BUILD_TOOLS_PREBUILT_NAME/kernel-build-tools/linux-x86/bin/pahole"
-          if [ ! -x "$PAHOLE_BIN" ]; then
-            PAHOLE_BIN="$(which pahole 2>/dev/null)"
-            [ -x "$PAHOLE_BIN" ] && echo "⚠️ pahole fallback to PATH: $PAHOLE_BIN"
-          fi
-          if [ -x "$PAHOLE_BIN" ]; then
-            echo "✅ pahole exists: $PAHOLE_BIN"
-          else
-            echo "❌ pahole 完全缺失，终止构建"
+          # Manifest-driven Toolchain Detection
+          TOOLCHAIN_SCRIPT="$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/detect-kernel-toolchain.py"
+          TOOLCHAIN_OUTPUT="$RUNNER_TEMP/toolchain.env"
+          if [[ ! -f "$TOOLCHAIN_SCRIPT" ]]; then
+            echo "❌ Toolchain detection script not found: $TOOLCHAIN_SCRIPT"
             exit 13
           fi
-
-          # RUSTC 检测与 fallback
-          if [[ "$ENABLE_RUST" == "true" ]]; then
-            RUSTC_BIN="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/$RUST_TOOLS_PREBUILT_NAME/rust/linux-x86/$RUSTC_DIR_VERSION/bin/rustc"
-            if [ ! -x "$RUSTC_BIN" ]; then
-              RUSTC_BIN="$(which rustc 2>/dev/null)"
-              [ -x "$RUSTC_BIN" ] && echo "⚠️ rustc fallback to PATH: $RUSTC_BIN"
-            fi
-            if [ -x "$RUSTC_BIN" ]; then
-              echo "✅ rustc exists: $RUSTC_BIN"
-              export RUSTC="$RUSTC_BIN"
-            else
-              echo "❌ rustc 完全缺失且 ENABLE_RUST=true，终止构建"
-              exit 13
-            fi
-          fi
+          python3 "$TOOLCHAIN_SCRIPT" --root "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform" --output "$TOOLCHAIN_OUTPUT"
+          source "$TOOLCHAIN_OUTPUT"
+          cat "$TOOLCHAIN_OUTPUT" >> "$GITHUB_ENV"
 
           LD_WRAPPER=""
           if [ "${{ github.event.inputs.BUILD_NOCACHE }}" = "false" ] && [[ "$KERNEL_VERSION" == 5.* ]]; then
